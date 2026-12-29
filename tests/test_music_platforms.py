@@ -619,6 +619,34 @@ class MusicPlatformAsyncTests(unittest.IsolatedAsyncioTestCase):
         song = await searcher._fetch_meting_song_by_id("qq", "wanted-mid")
         self.assertIsNone(song)
 
+    async def test_downloader_only_caches_complete_206_responses(self):
+        body = b"ID3" + b"x" * 2045
+        for content_range, complete in (
+            ("bytes 0-2047/2048", True),
+            ("bytes 0-2047/4096", False),
+            ("bytes 2048-4095/4096", False),
+            ("bytes 0-2047/*", False),
+            ("bytes 0-4095/4096", False),  # actual body shorter than claimed
+            ("invalid", False),
+            (None, False),
+        ):
+            with self.subTest(span=content_range), tempfile.TemporaryDirectory() as tmpdir:
+                response = FakeResponse(
+                    status=206, body=body, content_type="audio/mpeg",
+                    headers={"Content-Range": content_range} if content_range else {},
+                )
+                downloader = MusicDownloader(Path(tmpdir))
+                downloader._get_session = AsyncMock(return_value=FakeSession(response))
+                song = Song(id="test", name="test", audio_url="https://example.test/song")
+                result = await downloader.download(song)
+                if complete:
+                    self.assertEqual(Path(result.file_path).read_bytes(), body)
+                    self.assertFalse(result.unplayable_reason)
+                else:
+                    self.assertFalse(result.file_path)
+                    self.assertTrue(result.unplayable_reason)
+                    self.assertEqual(list(Path(tmpdir).iterdir()), [])
+
     async def test_downloader_uses_m4a_extension_for_qq_audio(self):
         body = b"\x00\x00\x00 ftypmp42" + b"audio-data" * 200
         response = FakeResponse(body=body, content_type="audio/mp4")

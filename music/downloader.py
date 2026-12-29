@@ -89,12 +89,21 @@ class MusicDownloader:
                 headers=headers or None,
                 timeout=aiohttp.ClientTimeout(total=60),
             ) as resp:
-                if resp.status != 200:
-                    if resp.status != 206:
-                        logger.error(
-                            f"[KookMusic] 下载失败 HTTP {resp.status}: {song.name}"
-                        )
+                expected_size = None
+                if resp.status == 206:
+                    # This path caches whole tracks. Never publish a partial segment.
+                    span = re.fullmatch(
+                        r"bytes 0-([0-9]+)/([0-9]+)",
+                        resp.headers.get("Content-Range", "").strip(),
+                        re.IGNORECASE,
+                    )
+                    if not span or int(span[1]) + 1 != int(span[2]):
+                        song.unplayable_reason = "音频源仅返回了部分内容，无法缓存整曲"
                         return song
+                    expected_size = int(span[2])
+                elif resp.status != 200:
+                    logger.error(f"[KookMusic] 下载失败 HTTP {resp.status}: {song.name}")
+                    return song
                 content_type = resp.headers.get("Content-Type", "").lower()
                 if self._is_invalid_content_type(content_type):
                     logger.error(
@@ -110,7 +119,7 @@ class MusicDownloader:
                     declared_size = int(content_length)
                 except (TypeError, ValueError):
                     declared_size = 0
-                if declared_size > self.MAX_AUDIO_BYTES:
+                if max(declared_size, expected_size or 0) > self.MAX_AUDIO_BYTES:
                     song.unplayable_reason = "音频文件超过 200MB 下载上限"
                     logger.error(f"[KookMusic] 音频文件过大: {song.name}")
                     return song
@@ -134,6 +143,11 @@ class MusicDownloader:
                 file_path.unlink(missing_ok=True)
                 song.unplayable_reason = "音频文件超过 200MB 下载上限"
                 logger.error(f"[KookMusic] 音频流超过大小限制: {song.name}")
+                return song
+
+            if expected_size is not None and bytes_written != expected_size:
+                file_path.unlink(missing_ok=True)
+                song.unplayable_reason = "下载的音频长度与声明的总长度不符"
                 return song
 
             if (
